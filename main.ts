@@ -2,16 +2,13 @@
 // Plain CommonJS JavaScript (valid TypeScript), node:fs only.
 //
 // One pass over the raw input bytes: no split, no regex, no per-line strings.
-// The mod-97 remainder is folded incrementally with small lookup tables, and
-// two consecutive digits are folded with a single table lookup.
+// The mod-97 remainder is folded incrementally with small lookup tables, two
+// consecutive digits are folded with a single lookup, the 4-character head is
+// peeled into its own loop, and output is written straight into a growing Buffer.
 const fs = require('node:fs');
 
 const IN_DIR = process.env.MAKEFUN_INPUT_DIR || '/input';
 const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-
-const VALID_TAIL = Buffer.from(' VALID\n');     // 7 bytes
-const INVALID_TAIL = Buffer.from(' INVALID\n'); // 9 bytes
-const XX_LINE = Buffer.from('XX INVALID\n');    // 11 bytes
 
 // (r * 10 + d) % 97 for r < 97, d < 10
 const MOD_D1 = new Uint8Array(970);
@@ -47,63 +44,67 @@ function processBuffer(input) {
     let fmt = 1;
     let c0 = 0;
     let c1 = 0;
-    let l0 = 0;
-    let l1 = 0;
+    let done = 0;
 
-    while (i < n) {
+    // Head: the first four stripped characters (two letters, two digits).
+    while (i < n && pos < 4) {
       let b = input[i];
-      if (b === 10) { i++; break; } // '\n' ends the line
+      if (b === 10) { i++; done = 1; break; } // '\n' ends the line
       if (b === 32) { i++; continue; } // strip only ASCII space
       if (b === 13 && (i + 1 === n || input[i + 1] === 10)) {
-        // trailing '\r' belongs to the line ending
-        i += i + 1 === n ? 1 : 2;
+        i += i + 1 === n ? 1 : 2; // trailing '\r' belongs to the line ending
+        done = 1;
         break;
       }
       i++;
       if (b >= 97 && b <= 122) b -= 32; // ASCII lowercase -> uppercase
-
       if (pos === 0) {
         c0 = b;
-        l0 = b >= 65 && b <= 90 ? 1 : 0;
+        if (b < 65 || b > 90) fmt = 0;
       } else if (pos === 1) {
         c1 = b;
-        l1 = b >= 65 && b <= 90 ? 1 : 0;
+        if (b < 65 || b > 90) fmt = 0;
+      } else if (b < 48 || b > 57) {
+        fmt = 0;
       }
+      first4[pos++] = b;
+    }
 
-      if (pos < 4) {
-        // head: two letters then two digits
-        first4[pos] = b;
-        if (pos < 2) {
-          if (b < 65 || b > 90) fmt = 0;
-        } else if (b < 48 || b > 57) {
+    // Body: everything after the head, folded into the remainder as it arrives.
+    if (!done) {
+      while (i < n) {
+        let b = input[i];
+        if (b === 10) { i++; break; }
+        if (b === 32) { i++; continue; }
+        if (b === 13 && (i + 1 === n || input[i + 1] === 10)) {
+          i += i + 1 === n ? 1 : 2;
+          break;
+        }
+        i++;
+        if (b >= 97 && b <= 122) b -= 32;
+        pos++;
+        if (b >= 48 && b <= 57) {
+          // fold two consecutive digits at once when possible
+          if (i < n) {
+            const c = input[i];
+            if (c >= 48 && c <= 57) {
+              i++;
+              pos++;
+              rem = MOD_D2[rem * 100 + (b - 48) * 10 + c - 48];
+              continue;
+            }
+          }
+          rem = MOD_D1[rem * 10 + b - 48];
+        } else if (b >= 65 && b <= 90) {
+          rem = MOD_D2[rem * 100 + b - 55];
+        } else {
           fmt = 0;
         }
-        pos++;
-        continue;
-      }
-
-      pos++;
-      if (b >= 48 && b <= 57) {
-        // fold two consecutive digits at once when possible
-        if (i < n) {
-          const c = input[i];
-          if (c >= 48 && c <= 57) {
-            i++;
-            pos++;
-            rem = MOD_D2[rem * 100 + (b - 48) * 10 + c - 48];
-            continue;
-          }
-        }
-        rem = MOD_D1[rem * 10 + b - 48];
-      } else if (b >= 65 && b <= 90) {
-        rem = MOD_D2[rem * 100 + b - 55];
-      } else {
-        fmt = 0;
       }
     }
 
+    // Moving the first four characters to the end == folding them last.
     if (pos >= 4) {
-      // move the first four characters to the end: fold them last
       for (let k = 0; k < 4; k++) {
         const b = first4[k];
         if (b < 58) rem = MOD_D1[rem * 10 + b - 48];
@@ -111,19 +112,16 @@ function processBuffer(input) {
       }
     }
 
-    if (pos >= 2 && l0 && l1) {
+    if (pos >= 2 && c0 >= 65 && c0 <= 90 && c1 >= 65 && c1 <= 90) {
       out[o++] = c0;
       out[o++] = c1;
       if (fmt === 1 && pos >= 15 && pos <= 34 && rem === 1) {
-        out.set(VALID_TAIL, o);
-        o += 7;
+        out[o++] = 32; out[o++] = 86; out[o++] = 65; out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
       } else {
-        out.set(INVALID_TAIL, o);
-        o += 9;
+        out[o++] = 32; out[o++] = 73; out[o++] = 78; out[o++] = 86; out[o++] = 65; out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
       }
     } else {
-      out.set(XX_LINE, o);
-      o += 11;
+      out[o++] = 88; out[o++] = 88; out[o++] = 32; out[o++] = 73; out[o++] = 78; out[o++] = 86; out[o++] = 65; out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
     }
   }
 
